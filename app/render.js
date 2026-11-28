@@ -1,249 +1,232 @@
-// DealDrop page HTML. Builds every view from the deal data: the board (the
-// summary strip, the search and filter controls, the cross-store comparison
-// and the deal grid), one deal's detail page, and the empty state. Every
-// value from the data is escaped before it reaches the page, so a stray
-// character in a product name can never break the markup.
+// DealDrop rendering: turns the DEALS array into the board, the compare
+// page, and the detail page. All markup is built here as strings; the
+// app entry point only decides which view to show.
 
-import { DEALS } from "./deals.js";
 import {
-  applyFilters,
-  boardStats,
   discountPct,
-  groupByProduct,
-  savings,
-  uniqueValues,
+  amountSaved,
+  formatMoney,
+  formatChecked,
+  domainOf,
+  uniqueList,
+  filterDeals,
+  sortDeals,
+  compareGroups,
+  boardStats,
 } from "./filters.js";
 
-const escape = (s) =>
-  String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
-
-const usd = (n) =>
-  `$${Number(n).toLocaleString("en-US", {
-    minimumFractionDigits: Number.isInteger(n) ? 0 : 2,
-    maximumFractionDigits: 2,
-  })}`;
-
-const checkedLabel = (iso) =>
-  new Date(iso).toLocaleString("en-US", {
-    day: "numeric",
-    month: "short",
-    year: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-    timeZone: "Asia/Jakarta",
-  }) + " WIB";
-
-// A source URL is shown as its host name, linked to the source itself, so a
-// shopper can open the page the price was read in.
-const sourceLabel = (url) => {
-  try {
-    return new URL(url).hostname.replace(/^www\./, "");
-  } catch {
-    return url;
-  }
-};
-
-const BADGE_CLASS = {
-  "NEW LOW": "badge-newlow",
-  STRONG: "badge-strong",
-  ROUTINE: "badge-routine",
-};
-
-function badge(signal) {
-  return `<span class="badge ${BADGE_CLASS[signal] || "badge-routine"}">${escape(signal)}</span>`;
+// Escape text that came from the data before it goes into markup.
+function esc(value) {
+  return String(value ?? "").replace(/[&<>"']/g, (c) => {
+    return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+  });
 }
 
-function storeAction(deal) {
-  if (deal.url) {
-    return `<a class="store-link" href="${escape(deal.url)}" target="_blank" rel="noopener">See it at ${escape(deal.store)} &rarr;</a>`;
-  }
-  return `<p class="link-pending">Store link arrives with the full research file.</p>`;
+function signalClass(signal) {
+  if (signal === "NEW LOW") return "sig-new";
+  if (signal === "STRONG") return "sig-strong";
+  return "sig-routine";
+}
+
+function sortOptions(current) {
+  const modes = [
+    ["pct", "Biggest % off"],
+    ["saved", "Biggest $ saved"],
+    ["low", "Lowest price"],
+    ["high", "Highest price"],
+  ];
+  return modes
+    .map(([value, label]) => `<option value="${value}"${value === current ? " selected" : ""}>${label}</option>`)
+    .join("");
+}
+
+function dropdownOptions(values, current, allLabel) {
+  const all = `<option value="all"${current === "all" ? " selected" : ""}>${allLabel}</option>`;
+  const rest = values
+    .map((v) => `<option value="${esc(v)}"${v === current ? " selected" : ""}>${esc(v)}</option>`)
+    .join("");
+  return all + rest;
+}
+
+function statsHtml(stats) {
+  const cards = [
+    [String(stats.total), "Verified deals"],
+    [String(stats.stores), "Stores"],
+    [`-${stats.biggest}%`, "Biggest cut"],
+    [formatMoney(stats.totalSaved), "Total you could save"],
+    [String(stats.newLows), "New lows"],
+  ];
+  return `<section class="stats">${cards
+    .map(([num, label]) => `<div class="stat"><div class="stat-num">${esc(num)}</div><div class="stat-label">${esc(label)}</div></div>`)
+    .join("")}</section>`;
+}
+
+function controlsHtml(deals, state) {
+  const categories = uniqueList(deals, "category");
+  const stores = uniqueList(deals, "store");
+  const discounts = [
+    [0, "Any discount"],
+    [20, "20% off or more"],
+    [30, "30% off or more"],
+    [40, "40% off or more"],
+    [50, "50% off or more"],
+  ];
+  const discountOpts = discounts
+    .map(([value, label]) => `<option value="${value}"${Number(state.minPct) === value ? " selected" : ""}>${label}</option>`)
+    .join("");
+  return `
+  <section class="controls">
+    <div class="controls-row">
+      <div class="control">
+        <label for="q">Search deals</label>
+        <input id="q" class="search-box" type="search" placeholder="Try &quot;AirPods&quot; or &quot;TV&quot;..." value="${esc(state.text)}">
+      </div>
+      <div class="control">
+        <label for="cat">Category</label>
+        <select id="cat" class="select">${dropdownOptions(categories, state.category, "All categories")}</select>
+      </div>
+      <div class="control">
+        <label for="store">Store</label>
+        <select id="store" class="select">${dropdownOptions(stores, state.store, "All stores")}</select>
+      </div>
+      <div class="control">
+        <label for="mindisc">Min. discount</label>
+        <select id="mindisc" class="select">${discountOpts}</select>
+      </div>
+      <div class="control">
+        <label for="sort">Sort by</label>
+        <select id="sort" class="select">${sortOptions(state.sort)}</select>
+      </div>
+    </div>
+    <p class="count-line"><strong id="shown-count"></strong> <span id="shown-text"></span></p>
+  </section>`;
 }
 
 function dealCard(deal) {
   const pct = discountPct(deal);
-  return `<li class="deal-card">
-    <div class="deal-top"><span class="store-chip">${escape(deal.store)}</span>${badge(deal.signal)}</div>
-    <p class="category">${escape(deal.category)}</p>
-    <h3><a href="#/deal/${encodeURIComponent(deal.id)}">${escape(deal.product)}</a></h3>
-    <div class="price-row">
-      <span class="sale">${usd(deal.salePrice)}</span>
-      <s class="was">${usd(deal.usualPrice)}</s>
-      <span class="off-pill">-${pct}%</span>
-    </div>
-    <p class="save-line">You save ${usd(savings(deal))}</p>
-    <p class="evidence">${escape(deal.signalEvidence)}</p>
-    ${deal.note ? `<p class="deal-note">Note: ${escape(deal.note)}</p>` : ""}
-    <p class="checked-line">Checked ${checkedLabel(deal.checkedAt)} &middot; Source: <a href="${escape(deal.source)}" target="_blank" rel="noopener">${escape(sourceLabel(deal.source))}</a></p>
-    <div class="card-actions">
-      ${storeAction(deal)}
-      <a class="detail-link" href="#/deal/${encodeURIComponent(deal.id)}">Full details &amp; price check &rarr;</a>
-    </div>
-  </li>`;
-}
-
-// One product's offers side by side, cheapest first. The cheapest offer
-// gets a BEST PRICE tag and a highlighted border; every offer that has a
-// store link shows it beside its price.
-function compareGroupsHtml(groups) {
-  return groups
-    .map((group) => {
-      const best = group.offers[0].salePrice;
-      const offers = group.offers
-        .map(
-          (o) => `<div class="offer${o.salePrice === best ? " best" : ""}">
-            <span class="store">${escape(o.store)}</span>${o.salePrice === best ? '<span class="best-tag">BEST PRICE</span>' : ""}
-            <div class="price">${usd(o.salePrice)} <s>${usd(o.usualPrice)}</s></div>
-            <p class="meta">-${discountPct(o)}% &middot; save ${usd(savings(o))}</p>
-            <p class="meta">Checked ${checkedLabel(o.checkedAt)}</p>
-            ${o.url ? `<a href="${escape(o.url)}" target="_blank" rel="noopener">See it at ${escape(o.store)} &rarr;</a>` : ""}
-          </div>`,
-        )
-        .join("");
-      return `<article class="compare-group"><h3>${escape(group.product)}</h3><div class="compare-offers">${offers}</div></article>`;
-    })
-    .join("");
-}
-
-function compareSection(deals) {
-  const groups = groupByProduct(deals).filter((g) => g.offers.length > 1);
-  if (groups.length === 0) return "";
-  return `<section class="section">
-    <h2>Compare across stores</h2>
-    <p class="sub">${groups.length} product${groups.length > 1 ? "s" : ""} sold at more than one store — cheapest first. <a href="#/compare">See the full comparison &rarr;</a></p>
-    ${compareGroupsHtml(groups)}
-  </section>`;
-}
-
-// The full cross-store comparison as its own page, so the whole board of
-// same-product prices is visible in one screenshot.
-export function comparePage() {
-  const groups = groupByProduct(DEALS).filter((g) => g.offers.length > 1);
-  return `<section class="section">
-    <p><a class="back" href="#/">&larr; All deals</a></p>
-    <h2>Compare across stores</h2>
-    <p class="sub">${groups.length} products sold at more than one store. Every offer is a verified deal of its own — cheapest first, with the store link beside each price.</p>
-    ${compareGroupsHtml(groups)}
-  </section>`;
-}
-
-function controlsHtml(state, categories, stores) {
-  const opt = (value, label, current) =>
-    `<option value="${escape(value)}"${String(value) === String(current) ? " selected" : ""}>${escape(label)}</option>`;
-  return `<section class="controls" aria-label="Search and filter deals">
-    <div class="controls-row">
-      <div class="field field-grow">
-        <label for="q">Search deals</label>
-        <input id="q" type="search" placeholder="Try “AirPods” or “TV”…" value="${escape(state.query || "")}">
-      </div>
-      <div class="field">
-        <label for="category">Category</label>
-        <select id="category">
-          ${opt("all", "All categories", state.category || "all")}
-          ${categories.map((c) => opt(c, c, state.category || "all")).join("")}
-        </select>
-      </div>
-      <div class="field">
-        <label for="store">Store</label>
-        <select id="store">
-          ${opt("all", "All stores", state.store || "all")}
-          ${stores.map((s) => opt(s, s, state.store || "all")).join("")}
-        </select>
-      </div>
-      <div class="field">
-        <label for="discount">Min. discount</label>
-        <select id="discount">
-          ${opt("0", "Any discount", state.minDiscount || "0")}
-          ${opt("20", "20% or more", state.minDiscount || "0")}
-          ${opt("40", "40% or more", state.minDiscount || "0")}
-          ${opt("50", "50% or more", state.minDiscount || "0")}
-        </select>
-      </div>
-      <div class="field">
-        <label for="sort">Sort by</label>
-        <select id="sort">
-          ${opt("discount", "Biggest % off", state.sort || "discount")}
-          ${opt("savings", "Biggest $ saved", state.sort || "discount")}
-          ${opt("price", "Lowest price", state.sort || "discount")}
-          ${opt("verdict", "Best verdict first", state.sort || "discount")}
-        </select>
-      </div>
-    </div>
-    <p class="result-count" id="result-count"></p>
-  </section>`;
-}
-
-function sortLabel(sort) {
-  if (sort === "savings") return "by dollars saved";
-  if (sort === "price") return "by lowest price";
-  if (sort === "verdict") return "by verdict";
-  return "by biggest discount";
-}
-
-export function listPage(state) {
-  const stats = boardStats(DEALS);
-  const shown = applyFilters(DEALS, state);
-  const categories = uniqueValues(DEALS, "category");
-  const stores = uniqueValues(DEALS, "store");
-  const cards = shown.map(dealCard).join("");
+  const save = amountSaved(deal);
+  const note = deal.note
+    ? `<p class="deal-note">${esc(deal.note)}</p>`
+    : "";
   return `
-  <section class="stats" aria-label="Board summary">
-    <div class="stat"><b>${stats.count}</b><span>verified deals</span></div>
-    <div class="stat"><b>${stats.stores}</b><span>stores</span></div>
-    <div class="stat"><b>-${stats.biggest}%</b><span>biggest cut</span></div>
-    <div class="stat"><b>$${stats.totalSaved.toLocaleString("en-US")}</b><span>total you could save</span></div>
-    <div class="stat"><b>${stats.newLow}</b><span>new lows</span></div>
-  </section>
-  ${controlsHtml(state, categories, stores)}
-  <section class="section">
-    <h2>All deals</h2>
-    <p class="sub">Sorted ${sortLabel(state.sort || "discount")} — ${shown.length} of ${DEALS.length} shown.</p>
-    ${shown.length === 0
-      ? '<p class="empty">No deal matches those filters. Clear the search or lower the minimum discount.</p>'
-      : `<ul class="deal-grid">${cards}</ul>`}
-  </section>
-  ${compareSection(shown)}`;
-}
-
-export function detailPage(id) {
-  const deal = DEALS.find((d) => d.id === id);
-  if (!deal) {
-    return `<section class="detail"><p><a class="back" href="#/">&larr; All deals</a></p>
-      <h1>Deal not found</h1><p>There is no deal at this address.</p></section>`;
-  }
-  const pct = discountPct(deal);
-  const others = deal.alsoAt || [];
-  const compareRows =
-    others.length > 0
-      ? `<h2>Also at other stores</h2><ul>${others
-          .map((o) => `<li>${escape(o.store)}: ${usd(o.price)}</li>`)
-          .join("")}</ul>`
-      : "";
-  return `<section class="detail">
-    <p><a class="back" href="#/">&larr; All deals</a></p>
-    <p><span class="store-chip">${escape(deal.store)}</span> ${badge(deal.signal)} <span class="category">${escape(deal.category)}</span></p>
-    <h1>${escape(deal.product)}</h1>
-    <div class="price-row">
-      <span class="sale">${usd(deal.salePrice)}</span>
-      <s class="was">${usd(deal.usualPrice)}</s>
-      <span class="off-pill">-${pct}%</span>
+  <article class="deal">
+    <div class="deal-top">
+      <span class="deal-store">${esc(deal.store)}</span>
+      <span class="sig ${signalClass(deal.signal)}">${esc(deal.signal)}</span>
     </div>
-    <p class="save-line">You save ${usd(savings(deal))} off the usual price.</p>
-    <dl>
-      <dt>Verdict</dt><dd>${escape(deal.signal)} — ${escape(deal.signalEvidence)}</dd>
-      <dt>Checked</dt><dd>${checkedLabel(deal.checkedAt)}</dd>
-      <dt>Read in</dt><dd><a href="${escape(deal.source)}" target="_blank" rel="noopener">${escape(sourceLabel(deal.source))}</a>. ${escape(deal.sourceNote)}</dd>
-      ${deal.note ? `<dt>Note</dt><dd>${escape(deal.note)}</dd>` : ""}
-      <dt>Usual price</dt><dd>${usd(deal.usualPrice)}</dd>
-      <dt>Sale price</dt><dd>${usd(deal.salePrice)}</dd>
-    </dl>
-    ${compareRows}
-    <div class="card-actions">${storeAction(deal)}</div>
-  </section>`;
+    <p class="deal-cat">${esc(deal.category)}</p>
+    <h3 class="deal-name">${esc(deal.product)}</h3>
+    <p class="deal-price"><span class="deal-sale">${formatMoney(deal.salePrice)}</span><s class="deal-usual">${formatMoney(deal.usualPrice)}</s><span class="deal-pct">-${pct}%</span></p>
+    <p class="deal-save">You save ${formatMoney(save)}</p>
+    <p class="deal-evidence">${esc(deal.signalEvidence)}</p>
+    ${note}
+    <p class="deal-meta">Checked ${esc(formatChecked(deal.checkedAt))} · Source: <a href="${esc(deal.source)}">${esc(domainOf(deal.source))}</a></p>
+    <a class="deal-cta" href="${esc(deal.url)}"><span>See it at ${esc(deal.store)} →</span></a>
+    <a class="deal-more" href="#/deal/${esc(deal.id)}">Full details &amp; price check →</a>
+  </article>`;
 }
 
-export function updateResultCount(state) {
-  const shown = applyFilters(DEALS, state);
-  const el = document.getElementById("result-count");
-  if (el) el.innerHTML = `<b>${shown.length}</b> of ${DEALS.length} deals shown`;
+// The visible list for the current state, cheapest-first logic aside:
+// the board sorts by the chosen mode.
+export function visibleDeals(deals, state) {
+  return sortDeals(filterDeals(deals, state), state.sort);
+}
+
+export function paintList(root, deals, state) {
+  const shown = visibleDeals(deals, state);
+  const count = root.querySelector("#shown-count");
+  const text = root.querySelector("#shown-text");
+  const grid = root.querySelector("#deal-grid");
+  if (count) count.textContent = String(shown.length);
+  if (text) text.textContent = ` of ${deals.length} deals shown`;
+  if (grid) {
+    grid.innerHTML = shown.length
+      ? shown.map(dealCard).join("")
+      : `<div class="empty"><strong>No deals match that search.</strong>Try a different word, or clear a filter.</div>`;
+  }
+  return shown;
+}
+
+// Full board: stats, controls, section heading, deal grid. Wires the
+// controls so every keystroke and dropdown change repaints the list.
+export function renderBoard(root, deals, state, onState) {
+  const stats = boardStats(deals);
+  root.innerHTML = `
+    ${statsHtml(stats)}
+    ${controlsHtml(deals, state)}
+    <h2 class="section-title">All deals</h2>
+    <p class="section-sub">Sorted by ${state.sort === "saved" ? "dollars saved" : state.sort === "low" ? "lowest price" : state.sort === "high" ? "highest price" : "biggest discount"} — <a href="#/compare">compare the same product across stores →</a></p>
+    <div id="deal-grid" class="deal-grid"></div>`;
+  const search = root.querySelector("#q");
+  const category = root.querySelector("#cat");
+  const store = root.querySelector("#store");
+  const mindisc = root.querySelector("#mindisc");
+  const sort = root.querySelector("#sort");
+  search.addEventListener("input", () => onState({ text: search.value }));
+  category.addEventListener("change", () => onState({ category: category.value }));
+  store.addEventListener("change", () => onState({ store: store.value }));
+  mindisc.addEventListener("change", () => onState({ minPct: Number(mindisc.value) }));
+  sort.addEventListener("change", () => onState({ sort: sort.value }));
+  paintList(root, deals, state);
+}
+
+export function renderCompare(root, deals) {
+  const groups = compareGroups(deals);
+  const blocks = groups.map((group) => {
+    const offers = group.offers.map((offer) => {
+      const pct = discountPct({ salePrice: offer.price, usualPrice: offer.usual });
+      const save = amountSaved({ salePrice: offer.price, usualPrice: offer.usual });
+      const tag = offer.cheapest ? `<span class="best-tag">BEST PRICE</span>` : "";
+      const link = offer.url
+        ? `<a class="offer-link" href="${esc(offer.url)}">See it at ${esc(offer.store)} →</a>`
+        : "";
+      return `
+      <div class="offer${offer.cheapest ? " offer-cheapest" : ""}">
+        <div class="offer-head"><span class="offer-store">${esc(offer.store)}</span>${tag}</div>
+        <p class="offer-price">${formatMoney(offer.price)}<s class="offer-usual">${formatMoney(offer.usual)}</s></p>
+        <p class="offer-delta">-${pct}% · save ${formatMoney(save)}</p>
+        <p class="offer-meta">Checked ${esc(formatChecked(offer.checkedAt))}</p>
+        ${link}
+      </div>`;
+    }).join("");
+    return `
+    <section class="compare-group">
+      <h3 class="compare-name">${esc(group.product)}</h3>
+      <div class="offer-row">${offers}</div>
+    </section>`;
+  }).join("");
+  root.innerHTML = `
+    <a class="back-link" href="#/">← All deals</a>
+    <h2 class="section-title">Compare across stores</h2>
+    <p class="section-sub">${groups.length} products sold at more than one store. Every offer is a verified deal of its own — cheapest first, with the store link beside each price.</p>
+    ${blocks}`;
+}
+
+export function renderDetail(root, deal) {
+  const pct = discountPct(deal);
+  const save = amountSaved(deal);
+  const note = deal.note
+    ? `<p class="detail-label">Condition</p><p class="detail-evidence">${esc(deal.note)}</p>`
+    : "";
+  const also = (deal.alsoAt || []).length
+    ? `<p class="detail-label">Same product at other stores</p>
+       <ul class="also-list">${deal.alsoAt.map((a) => `<li>${esc(a.store)} — ${formatMoney(a.price)}</li>`).join("")}</ul>`
+    : "";
+  root.innerHTML = `
+    <a class="back-link" href="#/">← All deals</a>
+    <article class="detail">
+      <p class="deal-cat">${esc(deal.category)}</p>
+      <h2 class="deal-name">${esc(deal.product)}</h2>
+      <p class="deal-top"><span class="deal-store">${esc(deal.store)}</span> <span class="sig ${signalClass(deal.signal)}">${esc(deal.signal)}</span></p>
+      <p class="deal-price"><span class="deal-sale">${formatMoney(deal.salePrice)}</span><s class="deal-usual">${formatMoney(deal.usualPrice)}</s><span class="deal-pct">-${pct}%</span></p>
+      <p class="deal-save">You save ${formatMoney(save)}</p>
+      <p class="detail-label">Why this signal</p>
+      <p class="detail-evidence">${esc(deal.signalEvidence)}</p>
+      <p class="detail-label">What the source said</p>
+      <p class="detail-source-note">${esc(deal.sourceNote)}</p>
+      ${note}
+      ${also}
+      <p class="deal-meta">Checked ${esc(formatChecked(deal.checkedAt))} · Source: <a href="${esc(deal.source)}">${esc(domainOf(deal.source))}</a></p>
+      <a class="deal-cta" href="${esc(deal.url)}"><span>See it at ${esc(deal.store)} →</span></a>
+    </article>`;
 }
